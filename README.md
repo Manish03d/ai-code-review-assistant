@@ -24,7 +24,7 @@ flowchart LR
 
 - **Structured PR diff fetching (`github_client.py`):** Uses `GET /repos/{owner}/{repo}/pulls/{pr_number}/files` with HTTP `Link`-header pagination, skips files with no text `patch` (binary/empty/oversized diffs), and reuses a single `httpx.Client` connection across pages.
 - **Focused AI review (`reviewer.py`):** Uses the `google-genai` SDK (default `gemini-3.5-flash`, configurable via `GEMINI_MODEL`) with a system prompt focused on real bugs and security issues while treating diff content as untrusted data. Caps diffs at `60,000` characters.
-- **Controlled retries (`reviewer.py`):** Disables the SDK's hidden default retry loop (`HttpRetryOptions(attempts=1)`) and implements explicit retries (**maximum 4 attempts**) with exponential backoff (`1s`, `2s`, `4s` + jitter) only for Gemini `429`, `503`, and connection/timeout errors. Permanent errors (`400`, `401`, `403`, `404`) fail fast.
+- **Controlled retries and fallback (`reviewer.py`):** Disables the SDK's hidden default retry loop (`HttpRetryOptions(attempts=1)`) and implements explicit retries (**maximum 4 attempts**) with exponential backoff (`1s`, `2s`, `4s` + jitter) only for Gemini `429`, `503`, and connection/timeout errors. If all 4 attempts fail and `GEMINI_FALLBACK_MODEL` is set (and different from the primary), it retries with the fallback model and records whichever model actually generated the comment. Permanent errors (`400`, `401`, `403`, `404`) fail fast.
 - **PR comment posting (`github_client.py`):** Posts Markdown reviews via `POST /repos/{owner}/{repo}/issues/{pr_number}/comments` and truncates comments under GitHub's size limit (`65,000` chars).
 - **Secure webhook server (`main.py`):** Verifies `X-Hub-Signature-256` against the **raw request bytes** using constant-time `hmac.compare_digest`, fails closed (`500`) if required secrets or `ALLOWED_REPOS` are missing/invalid, rejects non-allowlisted repositories (`403`), ignores PRs unless `author_association` is `OWNER`, `MEMBER`, or `COLLABORATOR`, handles `ping`, ignores unrelated events/actions, and runs reviews synchronously inside FastAPI `BackgroundTasks` so GitHub receives `202 Accepted` before timing out.
 
@@ -67,6 +67,7 @@ Copy-Item .env.example .env
 | `PR_NUMBER` | CLI only | Pull request number to inspect/review via CLI. |
 | `GEMINI_API_KEY` | Yes (Step 2+) | Free-tier API key from [Google AI Studio](https://aistudio.google.com/apikey). |
 | `GEMINI_MODEL` | No | Model override (default: `gemini-3.5-flash`). |
+| `GEMINI_FALLBACK_MODEL` | No | Optional fallback model (e.g. `gemini-3.5-flash-lite`) used if the primary model fails all 4 retry attempts. The posted comment names the model that actually wrote the review. |
 | `GITHUB_WEBHOOK_SECRET` | Yes (webhook) | Secret used to verify `X-Hub-Signature-256`. Generate with `.\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_hex(32))"`. |
 | `ALLOWED_REPOS` | Yes (webhook) | Comma-separated `owner/repo` allowlist (case-insensitive), e.g. `Manish03d/review-test`. Webhook fails closed (`500`) if unset or invalid and rejects other repos with `403`. |
 

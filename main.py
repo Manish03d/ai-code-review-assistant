@@ -76,6 +76,7 @@ def process_pr_review(
     gemini_api_key: str,
     model: str,
     delivery_id: str,
+    fallback_model: str | None = None,
 ) -> None:
     """Run the full PR review pipeline synchronously inside FastAPI's background threadpool."""
     logger.info("Starting review for %s#%d (delivery=%s)", repo, pr_number, delivery_id)
@@ -86,14 +87,15 @@ def process_pr_review(
             return
 
         diff_text = format_pr_changes(files)
-        review_text, was_truncated = review_diff(
+        review_text, was_truncated, used_model = review_diff(
             diff_text,
             api_key=gemini_api_key,
             model=model,
+            fallback_model=fallback_model,
         )
         comment_body = format_review_comment(
             review_text,
-            model=model,
+            model=used_model,
             was_truncated=was_truncated,
         )
         comment = post_pr_comment(
@@ -103,10 +105,11 @@ def process_pr_review(
             token=github_token,
         )
         logger.info(
-            "Posted review for %s#%d (delivery=%s): %s",
+            "Posted review for %s#%d (delivery=%s, model=%s): %s",
             repo,
             pr_number,
             delivery_id,
+            used_model,
             comment.get("html_url", "<url unavailable>"),
         )
     except httpx.HTTPStatusError as exc:
@@ -123,7 +126,7 @@ def process_pr_review(
             repo,
             pr_number,
             delivery_id,
-            _describe_gemini_error(exc, model),
+            _describe_gemini_error(exc, model, fallback_model=fallback_model),
         )
     except CONNECTION_ERRORS as exc:
         logger.error(
@@ -250,6 +253,7 @@ async def github_webhook(
     github_token = os.getenv("GITHUB_TOKEN", "").strip()
     gemini_api_key = os.getenv("GEMINI_API_KEY", "").strip()
     model = os.getenv("GEMINI_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL
+    fallback_model = os.getenv("GEMINI_FALLBACK_MODEL", "").strip() or None
 
     if not github_token or not gemini_api_key:
         raise HTTPException(
@@ -265,6 +269,7 @@ async def github_webhook(
         gemini_api_key=gemini_api_key,
         model=model,
         delivery_id=delivery_id,
+        fallback_model=fallback_model,
     )
 
     return JSONResponse(

@@ -73,19 +73,65 @@ def _retry_delay(attempt: int) -> float:
     return RETRY_BASE_DELAY * (2 ** (attempt - 1)) + random.uniform(0.0, RETRY_MAX_JITTER)
 
 
+def _generate_with_retries(
+    client: genai.Client,
+    model: str,
+    prompt: str,
+    config: types.GenerateContentConfig,
+    max_attempts: int,
+) -> str:
+    """Call Gemini for one model with explicit retry logic on 429, 503, and connection errors."""
+    response = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            response = client.models.generate_content(
+                model=model,
+                contents=prompt,
+                config=config,
+            )
+            break
+        except Exception as exc:
+            if not _is_retryable_error(exc) or attempt == max_attempts:
+                raise
+            delay = _retry_delay(attempt)
+            reason = f"HTTP {exc.code}" if isinstance(exc, errors.APIError) else type(exc).__name__
+            print(
+                f"Gemini request failed ({reason}) for '{model}'. Retrying in {delay:.1f}s "
+                f"(attempt {attempt + 1}/{max_attempts})...",
+                file=sys.stderr,
+            )
+            time.sleep(delay)
+
+    review_text = (response.text or "").strip() if response is not None else ""
+    if not review_text:
+        raise RuntimeError(f"Model '{model}' returned an empty review.")
+    return review_text
+
+
 def review_diff(
     diff_text: str,
     api_key: str,
     model: str = DEFAULT_MODEL,
     max_attempts: int = MAX_GEMINI_ATTEMPTS,
-) -> tuple[str, bool]:
-    """Send a formatted PR diff to Gemini with retry logic and return (review_markdown, was_truncated)."""
+    fallback_model: str | None = None,
+) -> tuple[str, bool, str]:
+    """Send a formatted PR diff to Gemini with retries and optional fallback model.
+
+    Returns (review_markdown, was_truncated, used_model).
+    """
     if not api_key or not api_key.strip():
         raise ValueError("Missing GEMINI_API_KEY.")
     if not diff_text.strip():
         raise ValueError("Diff text is empty.")
     if max_attempts < 1:
         raise ValueError("max_attempts must be at least 1.")
+
+    cleaned_model = model.strip()
+    if not cleaned_model:
+        raise ValueError("Model name cannot be empty.")
+    cleaned_fallback = (fallback_model or "").strip() or None
+    if cleaned_fallback == cleaned_model:
+        cleaned_fallback = None
 
     prepared_diff, was_truncated = truncate_diff(diff_text)
     prompt = f"Review the following GitHub pull request diff:\n\n{prepared_diff}"
@@ -102,31 +148,32 @@ def review_diff(
         temperature=0.2,
     )
 
-    response = None
-    for attempt in range(1, max_attempts + 1):
-        try:
-            response = client.models.generate_content(
-                model=model,
-                contents=prompt,
-                config=config,
-            )
-            break
-        except Exception as exc:
-            if not _is_retryable_error(exc) or attempt == max_attempts:
-                raise
-            delay = _retry_delay(attempt)
-            reason = f"HTTP {exc.code}" if isinstance(exc, errors.APIError) else type(exc).__name__
-            print(
-                f"Gemini request failed ({reason}). Retrying in {delay:.1f}s "
-                f"(attempt {attempt + 1}/{max_attempts})...",
-                file=sys.stderr,
-            )
-            time.sleep(delay)
-
-    review_text = (response.text or "").strip() if response is not None else ""
-    if not review_text:
-        raise RuntimeError("Model returned an empty review.")
-    return review_text, was_truncated
+    try:
+        review_text = _generate_with_retries(
+            client,
+            model=cleaned_model,
+            prompt=prompt,
+            config=config,
+            max_attempts=max_attempts,
+        )
+        return review_text, was_truncated, cleaned_model
+    except Exception as exc:
+        if not cleaned_fallback or not _is_retryable_error(exc):
+            raise
+        reason = f"HTTP {exc.code}" if isinstance(exc, errors.APIError) else type(exc).__name__
+        print(
+            f"Primary model '{cleaned_model}' failed after {max_attempts} attempts ({reason}). "
+            f"Falling back to '{cleaned_fallback}'...",
+            file=sys.stderr,
+        )
+        review_text = _generate_with_retries(
+            client,
+            model=cleaned_fallback,
+            prompt=prompt,
+            config=config,
+            max_attempts=max_attempts,
+        )
+        return review_text, was_truncated, cleaned_fallback
 
 
 def format_review_comment(
@@ -146,12 +193,21 @@ def format_review_comment(
     )
 
 
-def _describe_gemini_error(error: errors.APIError, model: str) -> str:
+def _describe_gemini_error(
+    error: errors.APIError,
+    model: str,
+    fallback_model: str | None = None,
+) -> str:
     """Turn common Gemini API errors into clear messages."""
     code = getattr(error, "code", None)
     if code in (401, 403):
         return "Gemini API authentication/permission failed. Check GEMINI_API_KEY in .env."
     if code == 404:
+        if fallback_model and fallback_model != model:
+            return (
+                f"Gemini model '{model}' or fallback '{fallback_model}' was not found. "
+                "Check GEMINI_MODEL and GEMINI_FALLBACK_MODEL."
+            )
         return f"Gemini model '{model}' was not found. Update GEMINI_MODEL in .env."
     if code == 429:
         return "Gemini API rate limit exceeded (429) after retries. Wait a moment and try again."
@@ -169,6 +225,7 @@ def main() -> None:
     github_token = os.getenv("GITHUB_TOKEN", "").strip()
     gemini_api_key = os.getenv("GEMINI_API_KEY", "").strip()
     model = os.getenv("GEMINI_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL
+    fallback_model = os.getenv("GEMINI_FALLBACK_MODEL", "").strip() or None
 
     missing = [
         name
@@ -213,13 +270,14 @@ def main() -> None:
     diff_text = format_pr_changes(files)
 
     try:
-        review_text, was_truncated = review_diff(
+        review_text, was_truncated, used_model = review_diff(
             diff_text,
             api_key=gemini_api_key,
             model=model,
+            fallback_model=fallback_model,
         )
     except errors.APIError as exc:
-        print(_describe_gemini_error(exc, model), file=sys.stderr)
+        print(_describe_gemini_error(exc, model, fallback_model=fallback_model), file=sys.stderr)
         sys.exit(1)
     except CONNECTION_ERRORS as exc:
         print(f"Network error while contacting Gemini after retries: {exc}", file=sys.stderr)
@@ -228,8 +286,8 @@ def main() -> None:
         print(f"Failed to generate review: {exc}", file=sys.stderr)
         sys.exit(1)
 
-    comment_body = format_review_comment(review_text, model=model, was_truncated=was_truncated)
-    print(f"=== AI Code Review for {repo}#{pr_number} (model: {model}) ===\n")
+    comment_body = format_review_comment(review_text, model=used_model, was_truncated=was_truncated)
+    print(f"=== AI Code Review for {repo}#{pr_number} (model: {used_model}) ===\n")
     print(comment_body)
 
     try:
